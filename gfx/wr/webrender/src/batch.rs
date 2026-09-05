@@ -1822,41 +1822,23 @@ impl BatchBuilder {
                 let text_run_scratch_handle = prim_info.kind_scratch.unwrap_text_run();
                 let run_scratch = &ctx.scratch.frame.text_runs[text_run_scratch_handle];
                 let subpx_dir = run_scratch.used_font.get_subpx_dir();
-
-                // The GPU buffer holding color + glyph blocks lives on
-                // per-instance scratch (`TextRunScratch.gpu_address`), since
-                // multiple prims that share an intern key need their own
-                // GPU blocks.
-                let prim_cache_address = run_scratch.gpu_address;
                 let prim_data = &ctx.data_stores.text_run[data_handle];
 
-                // The local prim rect is only informative for text primitives, as
-                // thus is not directly necessary for any drawing of the text run.
-                // However the glyph offsets are relative to the prim rect origin
-                // less the unsnapped reference frame offset. We also want the
-                // the snapped reference frame offset, because cannot recalculate
-                // it as it ignores the animated components for the transform. As
-                // such, we adjust the prim rect origin here, and replace the size
-                // with the unsnapped and snapped offsets respectively. This has
-                // the added bonus of avoiding quantization effects when storing
-                // floats in the extra header integers.
                 let glyph_keys = &ctx.scratch.frame.glyph_keys[run_scratch.glyph_keys_range];
-                // Template glyphs are stored relative to the run's pen origin
-                // (see TextRunTemplate::run_origin_offset). `run_origin_offset`
-                // was computed at scene-build against the *unsnapped* prim
-                // origin, so compose with that here — using the snapped prim
-                // rect would double-apply the snap delta (the shader handles
-                // device-grid snapping via `snapped_reference_frame_relative
-                // _offset`).
+
+                // `local_rect.p0` is the run anchor (the normalized prim rect
+                // origin). In device mode the shader transforms it to device
+                // space and adds the per-glyph device offsets stored at
+                // `gpu_address`. `user_data` carries the raster scale (for
+                // local-raster mode's raster -> local mapping) and the mode flag
+                // (0 = device, 1 = local raster).
                 let prim_header = PrimitiveHeader {
-                    local_rect: LayoutRect {
-                        min: prim_instance.unsnapped_prim_rect.min + prim_data.run_origin_offset,
-                        max: run_scratch.snapped_reference_frame_relative_offset.to_point(),
-                    },
-                    specific_prim_address: prim_cache_address.as_int(),
+                    local_rect: run_scratch.local_rect,
+                    local_clip_rect: run_scratch.local_clip_rect,
+                    specific_prim_address: run_scratch.gpu_address.as_int(),
                     user_data: [
                         (run_scratch.raster_scale * 65535.0).round() as i32,
-                        0,
+                        run_scratch.local_raster as i32,
                         0,
                         0,
                     ],
@@ -1928,14 +1910,12 @@ impl BatchBuilder {
                         // callback from request_glyphs(), rather than using the bounds of the
                         // entire text run. This improves batching when glyphs are fragmented
                         // over multiple textures in the texture cache.
-                        // This code is taken from the ps_text_run shader.
                         let tight_bounding_rect = {
                             let snap_bias = match subpx_dir {
                                 SubpixelDirection::None => DeviceVector2D::new(0.5, 0.5),
                                 SubpixelDirection::Horizontal => DeviceVector2D::new(0.125, 0.5),
                                 SubpixelDirection::Vertical => DeviceVector2D::new(0.5, 0.125),
                             };
-                            let text_offset = prim_header.local_rect.max.to_vector();
 
                             let pic_bounding_rect = if run_scratch.used_font.flags.contains(FontInstanceFlags::TRANSFORM_GLYPHS) {
                                 let mut device_bounding_rect = DeviceRect::default();
@@ -1946,8 +1926,6 @@ impl BatchBuilder {
                                 ).into_transform()
                                     .with_destination::<WorldPixel>()
                                     .then(&euclid::Transform3D::from_scale(ctx.global_device_pixel_scale));
-
-                                let glyph_translation = DeviceVector2D::new(glyph_transform.m41, glyph_transform.m42);
 
                                 let mut use_tight_bounding_rect = true;
                                 for glyph in glyphs {
@@ -1961,15 +1939,10 @@ impl BatchBuilder {
                                         }
                                     };
                                     let raster_glyph_offset = (transformed_offset + snap_bias).floor();
-                                    let raster_text_offset = (
-                                        glyph_transform.transform_vector2d(text_offset) +
-                                        glyph_translation +
-                                        DeviceVector2D::new(0.5, 0.5)
-                                    ).floor() - glyph_translation;
 
                                     let device_glyph_rect = DeviceRect::from_origin_and_size(
-                                        glyph.offset + raster_glyph_offset.to_vector() + raster_text_offset,
-                                        glyph.size.to_f32(),
+                                        raster_glyph_offset + glyph.offset.to_vector() * glyph.scale,
+                                        glyph.size.to_f32() * glyph.scale,
                                     );
 
                                     device_bounding_rect = device_bounding_rect.union(&device_glyph_rect);
@@ -2000,7 +1973,7 @@ impl BatchBuilder {
                                     let glyph_scale = LayoutToDeviceScale::new(glyph_raster_scale / glyph.scale);
                                     let raster_glyph_offset = (glyph_offset * LayoutToDeviceScale::new(glyph_raster_scale) + snap_bias).floor() / glyph.scale;
                                     let local_glyph_rect = LayoutRect::from_origin_and_size(
-                                        (glyph.offset + raster_glyph_offset.to_vector()) / glyph_scale + text_offset,
+                                        (glyph.offset + raster_glyph_offset.to_vector()) / glyph_scale,
                                         glyph.size.to_f32() / glyph_scale,
                                     );
 

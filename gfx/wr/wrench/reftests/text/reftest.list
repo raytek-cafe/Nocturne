@@ -81,3 +81,4 @@ skip_on(android) fuzzy(120,20800) == raster_root_C_8192.yaml raster_root_C_ref.y
 scale(*) platform(linux,mac) == rotate-snap-clip.yaml rotate-snap-clip-ref.yaml
 scale(*) platform(linux,mac) == rotate-snap-filter.yaml rotate-snap-filter-ref.yaml
 scale(*) fuzzy-if(env(android,device),47,6865) fuzzy-if(not(env(android,device)),4,6600) == mix-blend-layers.yaml mix-blend-layers-ref.yaml # Android device is Samsung Galaxy A51
+scale(1) options(disable-aa) == bug2067555.yaml bug2067555-ref.yaml

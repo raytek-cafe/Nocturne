@@ -20,6 +20,7 @@ use crate::prim_store::{
 use crate::resource_cache::ImageRequest;
 use crate::render_task::{RenderTask, RenderTaskKind};
 use crate::render_task_graph::RenderTaskId;
+use crate::space::SpaceSnapper;
 use crate::spatial_tree::SpatialNodeIndex;
 use crate::util::clamp_to_scale_factor;
 use crate::visibility::KindScratchHandle;
@@ -70,19 +71,20 @@ impl NormalBorderScratch {
         data_handle: NormalBorderDataHandle,
         prim_instance_index: PrimitiveInstanceIndex,
         prim_size: LayoutSize,
+        snapper: &SpaceSnapper,
         data_stores: &DataStores,
         scratch: &mut PrimitiveScratchBuffer,
     ) {
         let prim_data = &data_stores.normal_border[data_handle];
         let border = &prim_data.kind.border;
-        let widths = &prim_data.kind.widths;
+        let widths = snapper.snap_border_widths(&prim_data.kind.widths);
 
         let brush_open = scratch.frame.segments.open_range();
         let border_open = scratch.frame.border_segments.open_range();
         border::create_border_segments(
             prim_size,
             border,
-            widths,
+            &widths,
             scratch.frame.border_segments.data_mut(),
             scratch.frame.segments.data_mut(),
         );

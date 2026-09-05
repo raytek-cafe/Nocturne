@@ -151,6 +151,7 @@ fn prepare_primitives(
             device_pixel_scale,
         );
 
+        let mut border_snapper = None;
         for prim_instance_index in cluster.prim_range() {
             if frame_state.surface_builder.get_cmd_buffer_targets_for_prim(
                 &scratch.frame.draws[prim_instance_index],
@@ -166,6 +167,7 @@ fn prepare_primitives(
                     prim_instance_index,
                     cluster,
                     &mut quad_transform,
+                    &mut border_snapper,
                     pic_context,
                     pic_state,
                     frame_context,
@@ -219,6 +221,7 @@ fn prepare_prim_for_render(
     prim_instance_index: usize,
     cluster: &mut PrimitiveCluster,
     quad_transform: &mut QuadTransformState,
+    border_snapper: &mut Option<SpaceSnapper>,
     pic_context: &PictureContext,
     pic_state: &mut PictureState,
     frame_context: &FrameBuildingContext,
@@ -316,10 +319,17 @@ fn prepare_prim_for_render(
         let snapped_local_rect = scratch.frame.draws[prim_instance_index].snapped_local_rect;
         match prim_instance.kind {
             PrimitiveKind::NormalBorder { data_handle } => {
+                let snapper = border_snapper.get_or_insert_with(|| {
+                    let surface = &frame_state.surfaces[pic_context.surface_index.0];
+                    let mut snapper = SpaceSnapper::new(surface, frame_context.spatial_tree);
+                    snapper.set_target_spatial_node(cluster.spatial_node_index, frame_context.spatial_tree);
+                    snapper
+                });
                 NormalBorderScratch::build_for_prim(
                     data_handle,
                     PrimitiveInstanceIndex(prim_instance_index as u32),
                     snapped_local_rect.size(),
+                    snapper,
                     data_stores,
                     scratch,
                 );
@@ -443,9 +453,11 @@ fn prepare_interned_prim_for_render(
                 BoxShadowClipMode::Inset => prim_instance.unsnapped_prim_rect,
             };
             let element_rect = {
+                // Snap into the prim's surface raster space, matching how the
+                // prim's own rect was snapped in the visibility pass.
                 let mut snapper = SpaceSnapper::new(
-                    frame_context.spatial_tree.root_reference_frame_index(),
-                    RasterPixelScale::new(1.0),
+                    &frame_state.surfaces[pic_context.surface_index.0],
+                    frame_context.spatial_tree,
                 );
                 snapper.set_target_spatial_node(prim_spatial_node_index, frame_context.spatial_tree);
                 snapper.snap_rect(&unsnapped_element_rect)
@@ -700,25 +712,25 @@ fn prepare_interned_prim_for_render(
         }
         PrimitiveKind::TextRun { data_handle } => {
             profile_scope!("TextRun");
+
             let prim_data = &data_stores.text_run[*data_handle];
 
-            // The glyph transform has to match `glyph_transform` in "ps_text_run" shader.
-            // It's relative to the rasterizing space of a glyph.
+            // The transform has to match the prim -> raster transform applied
+            // by "ps_text_run" via `transform.m` + `device_pixel_scale`.
+            // `request_resources` uses it to map glyph pen positions into
+            // absolute device space for snapping.
             let transform = frame_context.spatial_tree
                 .get_relative_transform(
                     prim_spatial_node_index,
                     pic_context.raster_spatial_node_index,
                 )
                 .into_fast_transform();
-            // Template glyphs are stored relative to the run's pen origin, not
-            // the prim rect origin. `run_origin_offset` is `first_glyph - DL
-            // prim origin`, computed at scene-build against the *unsnapped*
-            // prim rect, so we re-add the unsnapped DL origin (not the
-            // frame-time snapped rect, which would double-apply the snap
-            // delta). Per-glyph snapping is handled separately by the
-            // `snap_to_device` path below.
-            let prim_offset = unsnapped_prim_rect_min.to_vector()
-                + prim_data.run_origin_offset;
+
+            // The run anchor is the normalized prim rect origin; glyph
+            // positions in the template are stored relative to it. Use the
+            // unsnapped rect so the anchor matches what the shader receives in
+            // `PrimitiveHeader.local_rect`.
+            let local_rect = prim_instance.unsnapped_prim_rect;
 
             let surface = &frame_state.surfaces[pic_context.surface_index.0];
 
@@ -752,7 +764,8 @@ fn prepare_interned_prim_for_render(
             };
 
             let text_run_handle = prim_data.request_resources(
-                prim_offset,
+                local_rect,
+                prim_info.clip_chain.local_clip_rect,
                 &transform.to_transform().with_destination::<_>(),
                 surface,
                 prim_spatial_node_index,
@@ -946,7 +959,7 @@ fn prepare_interned_prim_for_render(
 
                 return;
             }
-            
+
             let brush_segments = &scratch.frame.segments[nb_scratch.brush_segments_range];
             let gpu_address = border_data.write_brush_gpu_blocks(
                 common_data,

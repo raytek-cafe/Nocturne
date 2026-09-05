@@ -34,3 +34,4 @@ scale(*) != small-inset-outset.yaml small-inset-outset-notref.yaml
 fuzzy(1,90) == no-aa.yaml green-square.yaml
 fuzzy(1,20) skip_on(android,device) == border-double-1px.yaml border-double-1px-ref.yaml  # Fails on Pixel2
 == max-scale.yaml max-scale-ref.yaml
+== border-content-snap-scale.yaml border-content-snap-scale-ref.yaml
