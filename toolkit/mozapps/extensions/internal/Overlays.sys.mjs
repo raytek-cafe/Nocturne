@@ -2,6 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import {
+  prepareLegacyChromeWindow,
+  setLegacyOverlayAttribute,
+} from "resource://gre/modules/addons/LegacyChromeWindow.sys.mjs";
+
 const PLACEMENT_ATTRIBUTES = new Set([
   "insertafter",
   "insertbefore",
@@ -13,7 +18,9 @@ const OVERLAY_ATTRIBUTES = new Set([
   "removeelement",
 ]);
 const XMLNS_NAMESPACE = "http://www.w3.org/2000/xmlns/";
+const MISSING_ATTRIBUTE_TOKEN = "-moz-missing\n";
 const loadsByDocument = new WeakMap();
+const sheetsByDocument = new WeakMap();
 
 function registryValues(registry, key) {
   if (!registry || typeof registry.get !== "function") {
@@ -108,9 +115,10 @@ export class Overlays {
     return promise;
   }
 
-  constructor(overlayProvider, window) {
+  constructor(overlayProvider, window, mutationOwner = null) {
     this.overlayProvider = overlayProvider;
     this.window = window;
+    this.mutationOwner = mutationOwner;
     this.location = getDocumentLocation(window);
 
     this.unloadedScripts = [];
@@ -120,13 +128,21 @@ export class Overlays {
 
     this._decksToResolve = new Map();
     this._toolbarsToResolve = new Set();
-    this._loadedSheets = new Set();
+    let loadedSheets = sheetsByDocument.get(window.document);
+    if (!loadedSheets) {
+      loadedSheets = new Set();
+      sheetsByDocument.set(window.document, loadedSheets);
+    }
+    this._loadedSheets = loadedSheets;
     this._loadPromise = null;
     this._pendingFinish = null;
     this._loading = false;
     this._destroyed = false;
     this._finished = false;
     this._listeningForUnload = false;
+    this._whenDestroyed = new Promise(resolve => {
+      this._resolveDestroyed = resolve;
+    });
     this._onUnload = () => this._destroy();
   }
 
@@ -146,6 +162,8 @@ export class Overlays {
       throw new Error("Cannot load overlays into an unloaded window");
     }
 
+    const document = this.document;
+    let blockingOnload = false;
     this._loading = true;
     this._ensureUnloadListener();
     try {
@@ -171,12 +189,13 @@ export class Overlays {
       for (const sheet of this._registryValues("style", this.location)) {
         sheets.add(this._resolveURI(sheet, documentBase));
       }
-      for (const sheet of this._collectStyles(this.document, documentBase)) {
-        sheets.add(sheet);
-      }
 
       if (!overlayQueue.length && !sheets.size) {
         return;
+      }
+      if (document.readyState !== "complete") {
+        document.blockUnblockOnload(true);
+        blockingOnload = true;
       }
       this._readPersistedIDs();
 
@@ -229,6 +248,13 @@ export class Overlays {
         this.loadCSS(sheet);
       }
 
+      if (this.document.l10n) {
+        await Promise.race([this.document.l10n.ready, this._whenDestroyed]);
+        if (this._destroyed) {
+          return;
+        }
+      }
+
       for (const script of this.unloadedScripts) {
         if (this._destroyed) {
           return;
@@ -239,6 +265,9 @@ export class Overlays {
       this._scheduleFinish();
     } finally {
       this._loading = false;
+      if (blockingOnload) {
+        document.blockUnblockOnload(false);
+      }
       this._maybeRemoveUnloadListener();
     }
   }
@@ -401,7 +430,11 @@ export class Overlays {
   }
 
   _deleteElement(target) {
-    target?.remove();
+    if (this.mutationOwner) {
+      this.mutationOwner._removeElement(target);
+    } else {
+      target?.remove();
+    }
   }
 
   _mergeElement(target, source) {
@@ -457,11 +490,11 @@ export class Overlays {
       ) {
         continue;
       }
-      target.setAttributeNS(
-        attribute.namespaceURI,
-        attribute.name,
-        attribute.value
-      );
+      if (this.mutationOwner) {
+        this.mutationOwner._setAttribute(target, attribute);
+      } else {
+        setLegacyOverlayAttribute(target, attribute);
+      }
     }
   }
 
@@ -478,6 +511,9 @@ export class Overlays {
     }
     if (!palette) {
       return false;
+    }
+    if (palette.ownerDocument !== this.document) {
+      this.document.adoptNode(palette);
     }
 
     if (target) {
@@ -511,6 +547,14 @@ export class Overlays {
   }
 
   _findElementById(id) {
+    if (
+      this.location === "chrome://browser/content/browser.xhtml" &&
+      id.startsWith("customization-")
+    ) {
+      // Materialize the native lazy markup before merging customization nodes.
+      void this.window.gCustomizeMode;
+    }
+
     const element = this.document.getElementById(id);
     if (element) {
       return element;
@@ -601,6 +645,7 @@ export class Overlays {
     this._stripOverlayAttributes(node);
     this._restoreBeforeInsertion(node);
     parent.insertBefore(node, reference);
+    this.mutationOwner?.insertedNodes.push(node);
     this._trackToolbars(node);
     return node;
   }
@@ -654,6 +699,23 @@ export class Overlays {
     }
   }
 
+  _setPersistedAttribute(element, name, value) {
+    if (this.mutationOwner) {
+      this.mutationOwner._setAttribute(element, {
+        namespaceURI: null,
+        localName: name,
+        name,
+        value: value === MISSING_ATTRIBUTE_TOKEN ? null : value,
+      });
+      return;
+    }
+    if (value === MISSING_ATTRIBUTE_TOKEN) {
+      element.removeAttribute(name);
+    } else if (element.getAttribute(name) !== value) {
+      element.setAttribute(name, value);
+    }
+  }
+
   _restoreBeforeInsertion(node) {
     if (!this.xulStore) {
       return;
@@ -666,7 +728,8 @@ export class Overlays {
     menulists.push(...(node.querySelectorAll?.("menulist[id]") ?? []));
     for (const menulist of menulists) {
       if (menulist.id && this.persistedIDs.has(menulist.id)) {
-        menulist.setAttribute(
+        this._setPersistedAttribute(
+          menulist,
           "value",
           this.xulStore.getValue(this.location, menulist.id, "value")
         );
@@ -693,13 +756,10 @@ export class Overlays {
         if (name === "selectedIndex" && element.localName === "deck") {
           this._decksToResolve.set(element, value);
         } else if (
-          (element !== this.document.documentElement ||
-            !["height", "screenX", "screenY", "sizemode", "width"].includes(
-              name
-            )) &&
-          element.getAttribute(name) !== String(value)
+          element !== this.document.documentElement ||
+          !["height", "screenX", "screenY", "sizemode", "width"].includes(name)
         ) {
-          element.setAttribute(name, value);
+          this._setPersistedAttribute(element, name, value);
         }
       }
     }
@@ -712,24 +772,44 @@ export class Overlays {
     this._finished = true;
 
     for (const [deck, selectedIndex] of this._decksToResolve) {
-      deck.setAttribute("selectedIndex", selectedIndex);
+      this._setPersistedAttribute(deck, "selectedIndex", selectedIndex);
     }
 
     for (const toolbar of this._toolbarsToResolve) {
       if (!toolbar.id) {
         continue;
       }
-      const currentSet =
-        this.xulStore?.getValue(this.location, toolbar.id, "currentset") ||
-        toolbar.getAttribute("defaultset");
+      let currentSet = this.xulStore?.getValue(
+        this.location,
+        toolbar.id,
+        "currentset"
+      );
+      if (!currentSet || currentSet === MISSING_ATTRIBUTE_TOKEN) {
+        currentSet = toolbar.getAttribute("defaultset");
+      }
       if (!currentSet) {
         continue;
       }
       try {
         if ("currentSet" in toolbar) {
-          toolbar.currentSet = currentSet;
+          if (this.mutationOwner) {
+            this.mutationOwner._setAttribute(
+              toolbar,
+              {
+                namespaceURI: null,
+                localName: "currentset",
+                name: "currentset",
+                value: currentSet,
+              },
+              () => {
+                toolbar.currentSet = currentSet;
+              }
+            );
+          } else {
+            toolbar.currentSet = currentSet;
+          }
         } else {
-          toolbar.setAttribute("currentset", currentSet);
+          this._setPersistedAttribute(toolbar, "currentset", currentSet);
         }
       } catch (error) {
         console.error(`Unable to restore toolbar ${toolbar.id}`, error);
@@ -738,6 +818,9 @@ export class Overlays {
   }
 
   _scheduleFinish() {
+    if (this._destroyed) {
+      return;
+    }
     const finish = () => {
       this._finish();
       this._fireDeferredLoadHandlers();
@@ -935,22 +1018,29 @@ export class Overlays {
     }
 
     try {
+      let url;
       if (node.hasAttribute("src")) {
         const source = node.getAttribute("src");
         if (!source) {
           throw new Error("Overlay script has an empty source");
         }
-        const url = this._assertAllowedSource(
+        url = this._assertAllowedSource(
           source,
           "script",
           node.baseURI || node.ownerDocument?.documentURI || this.location
         );
-        Services.scriptloader.loadSubScript(url, this.window, "UTF-8");
       } else if (node.textContent) {
-        const url = `data:application/javascript;charset=UTF-8,${encodeURIComponent(
+        url = `data:application/javascript;charset=UTF-8,${encodeURIComponent(
           node.textContent
         )}`;
-        Services.scriptloader.loadSubScript(url, this.window, "UTF-8");
+      }
+      if (url) {
+        prepareLegacyChromeWindow(this.window);
+        Services.scriptloader.loadSubScriptWithOptions(url, {
+          target: this.window,
+          charset: "UTF-8",
+          allowUnsafeURL: true,
+        });
       }
     } finally {
       if (patched) {
@@ -975,6 +1065,10 @@ export class Overlays {
       "stylesheet",
       this.document.baseURI || this.location
     );
+    if (this.mutationOwner) {
+      this.mutationOwner._loadSheet(sheet);
+      return;
+    }
     if (this._loadedSheets.has(sheet)) {
       return;
     }
@@ -1018,6 +1112,7 @@ export class Overlays {
       return;
     }
     this._destroyed = true;
+    this._resolveDestroyed();
     this._cleanupPendingFinish();
 
     if (this._listeningForUnload) {

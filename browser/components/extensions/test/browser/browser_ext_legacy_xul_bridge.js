@@ -15,6 +15,11 @@ const { Overlays } = ChromeUtils.importESModule(
   "resource://gre/modules/addons/Overlays.sys.mjs"
 );
 
+const { AddonTestUtils } = ChromeUtils.importESModule(
+  "resource://testing-common/AddonTestUtils.sys.mjs"
+);
+AddonTestUtils.initMochitest(this);
+
 function getManifest(id = EXTENSION_ID, type = "bootstrap") {
   return {
     manifest_version: 2,
@@ -348,6 +353,196 @@ add_task(async function test_legacy_xul_bridge() {
   }
 });
 
+add_task(async function test_embedded_webextension_disable_and_reenable() {
+  const id = "legacy-embedded-shutdown@test.invalid";
+  const topic = "test-legacy-embedded-webextension-message";
+  const xpi = AddonTestUtils.createTempXPIFile({
+    "install.rdf": `<?xml version="1.0"?>
+      <RDF xmlns="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+           xmlns:em="http://www.mozilla.org/2004/em-rdf#">
+        <Description about="urn:mozilla:install-manifest">
+          <em:id>${id}</em:id>
+          <em:type>2</em:type>
+          <em:name>Legacy embedded WebExtension test</em:name>
+          <em:version>1.0</em:version>
+          <em:bootstrap>true</em:bootstrap>
+          <em:hasEmbeddedWebExtension>true</em:hasEmbeddedWebExtension>
+          <em:targetApplication>
+            <Description>
+              <em:id>${Services.appinfo.ID}</em:id>
+              <em:minVersion>1</em:minVersion>
+              <em:maxVersion>*</em:maxVersion>
+            </Description>
+          </em:targetApplication>
+        </Description>
+      </RDF>`,
+    "bootstrap.js": `
+      async function startup(data) {
+        const { browser } = await data.webExtension.startup();
+        browser.runtime.onMessage.addListener(message => {
+          Services.obs.notifyObservers(null, ${JSON.stringify(topic)}, message);
+        });
+      }
+      function install() {}
+      function shutdown() {}
+      function uninstall() {}
+    `,
+    "webextension/manifest.json": JSON.stringify({
+      manifest_version: 2,
+      name: "Embedded WebExtension",
+      version: "1.0",
+      background: { scripts: ["background.js"] },
+    }),
+    "webextension/background.js":
+      'browser.runtime.sendMessage("background started");',
+  });
+
+  const messages = [];
+  const onMessage = (_subject, _topic, data) => messages.push(data);
+  Services.obs.addObserver(onMessage, topic);
+
+  try {
+    const waitForMessage = count =>
+      TestUtils.waitForCondition(
+        () => messages.length === count,
+        `The embedded background sent message ${count}`
+      );
+    const addon = await AddonManager.installTemporaryAddon(xpi);
+    await waitForMessage(1);
+    is(messages[0], "background started", "The bridge receives messages");
+    const firstPolicy = WebExtensionPolicy.getByID(id);
+
+    await addon.disable();
+    is(WebExtensionPolicy.getByID(id), null, "Disable deactivates the policy");
+
+    await addon.enable();
+    await waitForMessage(2);
+    is(messages[1], "background started", "Re-enable starts a new background");
+    isnot(
+      WebExtensionPolicy.getByID(id),
+      firstPolicy,
+      "Re-enable uses a new policy"
+    );
+  } finally {
+    Services.obs.removeObserver(onMessage, topic);
+    await (await AddonManager.getAddonByID(id))?.uninstall();
+  }
+});
+
+add_task(async function test_explicit_override_wins_over_skin_mapping() {
+  const id = "legacy-skin-override@test.invalid";
+  const packageName = "legacyskinoverride";
+  const extension = ExtensionTestUtils.loadExtension({
+    useAddonManager: "temporary",
+    manifest: getManifest(id),
+    files: {
+      "bootstrap.js": "",
+      "chrome.manifest": `
+        content ${packageName} content/
+        skin ${packageName} classic/1.0 skin/
+        override chrome://${packageName}/skin/probe.css chrome://${packageName}/content/explicit.css
+      `,
+      "content/explicit.css": ":root { --legacy-skin-source: explicit; }",
+      "skin/probe.css": ":root { --legacy-skin-source: generated; }",
+    },
+  });
+  let started = false;
+
+  try {
+    await extension.startup();
+    started = true;
+
+    const chromeRegistry = Cc[
+      "@mozilla.org/chrome/chrome-registry;1"
+    ].getService(Ci.nsIChromeRegistry);
+    const resolvedURI = chromeRegistry.convertChromeURL(
+      Services.io.newURI(`chrome://${packageName}/skin/probe.css`)
+    );
+
+    ok(
+      resolvedURI.spec.endsWith("/content/explicit.css"),
+      "The chrome registry resolves the skin URL to the explicit override"
+    );
+  } finally {
+    if (started) {
+      await extension.unload();
+    } else {
+      try {
+        await extension.unload();
+      } catch {}
+    }
+  }
+});
+
+add_task(async function test_target_stylesheet_is_not_an_overlay_source() {
+  const id = "legacy-target-stylesheet@test.invalid";
+  const packageName = "legacytargetstylesheet";
+  const injectedNodeID = "legacy-target-stylesheet-injection";
+  const marker = "__legacyTargetStylesheetOverlayRuns";
+  const hadMarker = Object.prototype.hasOwnProperty.call(window, marker);
+  const originalMarker = window[marker];
+  const targetStylesheet = document.createProcessingInstruction(
+    "xml-stylesheet",
+    'href="chrome://global/skin/global.css" type="text/css"'
+  );
+  const extension = ExtensionTestUtils.loadExtension({
+    useAddonManager: "temporary",
+    manifest: getManifest(id, "xul"),
+    files: {
+      "chrome.manifest": `
+        content ${packageName} content/
+        overlay ${BROWSER_URL} chrome://${packageName}/content/overlay.xhtml
+      `,
+      "content/overlay.xhtml": `<?xml version="1.0"?>
+        <overlay xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul">
+          <toolbox id="navigator-toolbox">
+            <hbox id="${injectedNodeID}" hidden="true" />
+          </toolbox>
+          <script src="script.js" />
+        </overlay>`,
+      "content/script.js": `window.${marker} = (window.${marker} || 0) + 1;`,
+    },
+  });
+  let started = false;
+
+  window[marker] = 0;
+  document.insertBefore(targetStylesheet, document.documentElement);
+
+  try {
+    await extension.startup();
+    started = true;
+
+    is(window[marker], 1, "The package-local overlay script executed");
+    ok(
+      document.getElementById(injectedNodeID),
+      "The overlay completed while the target stylesheet remained present"
+    );
+    is(
+      targetStylesheet.parentNode,
+      document,
+      "The target document retained its existing stylesheet"
+    );
+  } finally {
+    try {
+      if (started) {
+        await extension.unload();
+      } else {
+        try {
+          await extension.unload();
+        } catch {}
+      }
+    } finally {
+      targetStylesheet.remove();
+      document.getElementById(injectedNodeID)?.remove();
+      if (hadMarker) {
+        window[marker] = originalMarker;
+      } else {
+        delete window[marker];
+      }
+    }
+  }
+});
+
 add_task(async function test_restartless_overlay_scripts_are_rejected() {
   const id = "legacy-overlay-script@test.invalid";
   const packageName = "legacyoverlayscripttest";
@@ -426,7 +621,8 @@ function getAttributeOwnerExtension(scenarioIndex, ownerIndex) {
         `,
         "content/overlay.xhtml": `<?xml version="1.0"?>
           <overlay xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul">
-            <toolbox id="navigator-toolbox" data-legacy-attribute-owner="${value}" />
+            <toolbox id="navigator-toolbox" data-legacy-attribute-owner="${value}"
+                     oncommand="this.setAttribute('data-legacy-handler-owner', '${value}')" />
           </overlay>`,
       },
     }),
@@ -437,12 +633,20 @@ add_task(async function test_legacy_overlay_attribute_owner_unload_orders() {
   const attribute = "data-legacy-attribute-owner";
   const baseValue = "base";
   const target = document.getElementById("navigator-toolbox");
+  const handlerAttribute = "data-legacy-handler-owner";
+  const originalHandler = target.oncommand;
+  const assertHandler = (expected, description) => {
+    target.removeAttribute(handlerAttribute);
+    target.dispatchEvent(new Event("command"));
+    is(target.getAttribute(handlerAttribute), expected, description);
+  };
   const hadAttribute = target.hasAttribute(attribute);
   const originalValue = target.getAttribute(attribute);
   const activeExtensions = new Set();
   let cleanupError;
 
   target.setAttribute(attribute, baseValue);
+  target.oncommand = () => target.setAttribute(handlerAttribute, baseValue);
 
   try {
     const scenarios = [
@@ -476,6 +680,7 @@ add_task(async function test_legacy_overlay_attribute_owner_unload_orders() {
           owner.value,
           `${scenario.label}: the latest extension owns the attribute`
         );
+        assertHandler(owner.value, `${scenario.label}: latest handler runs`);
       }
 
       const firstUnloaded = owners[scenario.order[0]];
@@ -486,6 +691,10 @@ add_task(async function test_legacy_overlay_attribute_owner_unload_orders() {
         scenario.remainingValue,
         `${scenario.label}: unloading one extension restores the remaining owner`
       );
+      assertHandler(
+        scenario.remainingValue,
+        `${scenario.label}: remaining handler runs`
+      );
 
       const secondUnloaded = owners[scenario.order[1]];
       await secondUnloaded.extension.unload();
@@ -495,6 +704,7 @@ add_task(async function test_legacy_overlay_attribute_owner_unload_orders() {
         baseValue,
         `${scenario.label}: unloading both extensions restores the base value`
       );
+      assertHandler(baseValue, `${scenario.label}: original handler runs`);
     }
   } finally {
     for (const extension of [...activeExtensions].reverse()) {
@@ -509,6 +719,8 @@ add_task(async function test_legacy_overlay_attribute_owner_unload_orders() {
     } else {
       target.removeAttribute(attribute);
     }
+    target.oncommand = originalHandler;
+    target.removeAttribute(handlerAttribute);
   }
 
   if (cleanupError) {

@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import { setLegacyOverlayAttribute } from "resource://gre/modules/addons/LegacyChromeWindow.sys.mjs";
 import { Overlays } from "resource://gre/modules/addons/Overlays.sys.mjs";
 
 const PLACEMENT_ATTRIBUTES = new Set([
@@ -11,19 +12,33 @@ const PLACEMENT_ATTRIBUTES = new Set([
 ]);
 const XMLNS_NAMESPACE = "http://www.w3.org/2000/xmlns/";
 const attributeOwnersByElement = new WeakMap();
+const sheetOwnersByDocument = new WeakMap();
 
 function getAttributeKey(namespace, localName) {
   return `${namespace ?? ""}\u0000${localName}`;
 }
 
 function hasAttributeValue(element, state, value) {
-  return (
-    element.hasAttributeNS(state.namespace, state.localName) &&
-    element.getAttributeNS(state.namespace, state.localName) === value
-  );
+  return value === null
+    ? !element.hasAttributeNS(state.namespace, state.localName)
+    : element.hasAttributeNS(state.namespace, state.localName) &&
+        element.getAttributeNS(state.namespace, state.localName) === value;
 }
 
-function claimAttribute(element, attribute, previousOwner) {
+function preserveExternalHandlers(state) {
+  const topOwner = state.owners.at(-1);
+  for (const [index, handler] of state.handlers.entries()) {
+    const value = handler.target[handler.name];
+    if (value !== topOwner.handlers[index]) {
+      handler.base = value;
+      for (const owner of state.owners) {
+        owner.handlers[index] = value;
+      }
+    }
+  }
+}
+
+function claimAttribute(element, attribute, previousOwner, apply = null) {
   const namespace = attribute.namespaceURI;
   const localName = attribute.localName;
   const key = getAttributeKey(namespace, localName);
@@ -33,6 +48,8 @@ function claimAttribute(element, attribute, previousOwner) {
 
   if (topOwner && !hasAttributeValue(element, state, topOwner.value)) {
     state = null;
+  } else if (topOwner) {
+    preserveExternalHandlers(state);
   }
   if (!states) {
     states = new Map();
@@ -40,12 +57,29 @@ function claimAttribute(element, attribute, previousOwner) {
   }
   if (!state) {
     const baseAttribute = element.getAttributeNodeNS(namespace, localName);
+    const handlers = [];
+    if (attribute.name.startsWith("on")) {
+      const targets = [element];
+      if (element === element.ownerDocument.documentElement) {
+        targets.push(element.ownerDocument.defaultView);
+      }
+      for (const target of targets) {
+        if (target && attribute.name in target) {
+          handlers.push({
+            target,
+            name: attribute.name,
+            base: target[attribute.name],
+          });
+        }
+      }
+    }
     state = {
       base: baseAttribute
         ? { name: baseAttribute.name, value: baseAttribute.value }
         : null,
       localName,
       namespace,
+      handlers,
       owners: [],
     };
     states.set(key, state);
@@ -57,9 +91,26 @@ function claimAttribute(element, attribute, previousOwner) {
     state.owners.splice(ownerIndex, 1);
   }
   owner.name = attribute.name;
-  owner.value = attribute.value;
   state.owners.push(owner);
-  element.setAttributeNS(namespace, attribute.name, attribute.value);
+  try {
+    try {
+      if (apply) {
+        apply();
+      } else if (attribute.value === null) {
+        element.removeAttributeNS(namespace, localName);
+      } else {
+        setLegacyOverlayAttribute(element, attribute);
+      }
+    } finally {
+      owner.value = element.hasAttributeNS(namespace, localName)
+        ? element.getAttributeNS(namespace, localName)
+        : null;
+      owner.handlers = state.handlers.map(handler => handler.target[handler.name]);
+    }
+  } catch (error) {
+    releaseAttribute(element, key, owner);
+    throw error;
+  }
   return owner;
 }
 
@@ -82,6 +133,7 @@ function releaseAttribute(element, key, owner) {
     forgetState();
     return;
   }
+  preserveExternalHandlers(state);
   if (ownerIndex !== state.owners.length - 1) {
     state.owners.splice(ownerIndex, 1);
     return;
@@ -90,11 +142,20 @@ function releaseAttribute(element, key, owner) {
   state.owners.pop();
   const nextOwner = state.owners.at(-1);
   if (nextOwner) {
-    element.setAttributeNS(state.namespace, nextOwner.name, nextOwner.value);
+    if (nextOwner.value === null) {
+      element.removeAttributeNS(state.namespace, state.localName);
+    } else {
+      element.setAttributeNS(state.namespace, nextOwner.name, nextOwner.value);
+    }
   } else if (state.base) {
     element.setAttributeNS(state.namespace, state.base.name, state.base.value);
   } else {
     element.removeAttributeNS(state.namespace, state.localName);
+  }
+  for (const [index, handler] of state.handlers.entries()) {
+    handler.target[handler.name] = nextOwner
+      ? nextOwner.handlers[index]
+      : handler.base;
   }
 
   if (!state.owners.length) {
@@ -133,7 +194,7 @@ function isSupportedDocument(document) {
   }
 }
 
-function getOpenDocuments() {
+export function getOpenDocuments() {
   const documents = new Set();
   for (const window of Services.wm.getEnumerator(null)) {
     const docShell = window.docShell;
@@ -169,6 +230,7 @@ export class LegacyXULOverlayManager {
     this.active = false;
     this.sessions = new Set();
     this.sessionsByDocument = new WeakMap();
+    this.stopping = false;
   }
 
   async start() {
@@ -233,20 +295,45 @@ export class LegacyXULOverlayManager {
     }
   }
 
-  _forgetSession(session) {
-    this.sessions.delete(session);
-    this.sessionsByDocument.delete(session.document);
+  loadOverlay(document, url, onMerged) {
+    if (this.stopping) {
+      return Promise.reject(new Error(`Cannot load inactive legacy overlay ${url}`));
+    }
+
+    const session = new LegacyOverlaySession(this, document);
+    this.sessions.add(session);
+    session.promise = session.loadOverlay(url).catch(error => {
+      session.destroy();
+      if (!this.stopping) {
+        throw error;
+      }
+    }).then(() => {
+      if (!session.destroyed) {
+        onMerged();
+      }
+    });
+    return session.promise;
   }
 
-  stop() {
+  _forgetSession(session) {
+    this.sessions.delete(session);
+    if (this.sessionsByDocument.get(session.document) === session) {
+      this.sessionsByDocument.delete(session.document);
+    }
+  }
+
+  async stop() {
+    this.stopping = true;
     if (this.active) {
       Services.obs.removeObserver(this, "chrome-document-interactive");
       this.active = false;
     }
 
-    for (const session of [...this.sessions]) {
+    const sessions = [...this.sessions];
+    for (const session of sessions.reverse()) {
       session.destroy();
     }
+    await Promise.allSettled(sessions.map(session => session.promise));
   }
 }
 
@@ -319,6 +406,11 @@ export class LegacyStaticXULOverlayManager {
     await Overlays.load(this.manifest, window);
   }
 
+  async loadOverlay(document, url, onMerged) {
+    await new Overlays(this.manifest, document.defaultView).load(url);
+    onMerged();
+  }
+
   stop() {
     if (this.active) {
       Services.obs.removeObserver(this, "chrome-document-interactive");
@@ -341,8 +433,14 @@ class LegacyOverlaySession {
     this.loadedSheets = new Set();
     this.requests = new Set();
     this.destroyed = false;
+    this.loader = null;
     this._onUnload = () => this.destroy();
     this.window.addEventListener("unload", this._onUnload, { once: true });
+  }
+
+  async loadOverlay(url) {
+    this.loader = new Overlays(this.manifest, this.window, this);
+    await this.loader.load(url);
   }
 
   async apply(overlayURLs, styleURLs) {
@@ -579,13 +677,17 @@ class LegacyOverlaySession {
         continue;
       }
 
-      const key = getAttributeKey(attribute.namespaceURI, attribute.localName);
-      if (!this.attributeChanges.has(target)) {
-        this.attributeChanges.set(target, new Map());
-      }
-      const changes = this.attributeChanges.get(target);
-      changes.set(key, claimAttribute(target, attribute, changes.get(key)));
+      this._setAttribute(target, attribute);
     }
+  }
+
+  _setAttribute(target, attribute, apply = null) {
+    const key = getAttributeKey(attribute.namespaceURI, attribute.localName);
+    if (!this.attributeChanges.has(target)) {
+      this.attributeChanges.set(target, new Map());
+    }
+    const changes = this.attributeChanges.get(target);
+    changes.set(key, claimAttribute(target, attribute, changes.get(key), apply));
   }
 
   _insertElement(fallbackParent, source, deferMissingPlacement = false) {
@@ -648,8 +750,17 @@ class LegacyOverlaySession {
       );
     }
 
-    const windowUtils = this.window.windowUtils;
-    windowUtils.loadSheetUsingURIString(url, windowUtils.AUTHOR_SHEET);
+    let sheets = sheetOwnersByDocument.get(this.document);
+    if (!sheets) {
+      sheets = new Map();
+      sheetOwnersByDocument.set(this.document, sheets);
+    }
+    if (!sheets.has(url)) {
+      const windowUtils = this.window.windowUtils;
+      windowUtils.loadSheetUsingURIString(url, windowUtils.AUTHOR_SHEET);
+      sheets.set(url, 0);
+    }
+    sheets.set(url, sheets.get(url) + 1);
     this.loadedSheets.add(url);
   }
 
@@ -664,6 +775,7 @@ class LegacyOverlaySession {
       return;
     }
     this.destroyed = true;
+    this.loader?._destroy();
 
     this.window.removeEventListener("unload", this._onUnload);
     for (const request of this.requests) {
@@ -700,6 +812,13 @@ class LegacyOverlaySession {
     this.removedNodes.length = 0;
 
     for (const url of this.loadedSheets) {
+      const sheets = sheetOwnersByDocument.get(this.document);
+      const owners = sheets.get(url) - 1;
+      if (owners) {
+        sheets.set(url, owners);
+        continue;
+      }
+      sheets.delete(url);
       try {
         const windowUtils = this.window.windowUtils;
         windowUtils.removeSheetUsingURIString(url, windowUtils.AUTHOR_SHEET);
