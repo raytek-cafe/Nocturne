@@ -156,6 +156,8 @@ class nsIOService final : public nsIIOService,
   nsIOService();
   ~nsIOService();
   nsresult SetConnectivityInternal(bool aConnectivity);
+  nsresult UnregisterProtocolHandlerInternal(
+      const nsACString& aScheme, nsIProtocolHandler* aExpectedHandler);
 
   nsresult OnNetworkLinkEvent(const char* data);
 

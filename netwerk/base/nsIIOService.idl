@@ -394,6 +394,19 @@ interface nsIIOService : nsISupports
      */
     [implicit_jscontext]
     jsval parseCacheControlHeader(in ACString aCacheControlHeader);
+
+    /**
+     * Unregister a runtime protocol handler only if it is aExpectedHandler.
+     * The identity check and removal are atomic and ignore external protocol
+     * policy. Appended here to preserve existing native vtable slots.
+     *
+     * @param aScheme the scheme to unregister a handler for.
+     * @param aExpectedHandler the non-null handler instance expected to own it.
+     * @throws NS_ERROR_INVALID_ARG if aScheme is empty or aExpectedHandler is null.
+     * @throws NS_ERROR_FACTORY_NOT_REGISTERED if absent or owned by another handler.
+     */
+    void unregisterProtocolHandlerIfOwned(in ACString aScheme,
+                                          in nsIProtocolHandler aExpectedHandler);
 };
 
 %{C++

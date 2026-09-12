@@ -2208,6 +2208,12 @@ interface nsIDOMWindowUtils : nsISupports {
   // Get/Set microtask level. If you don't know how microtasks work both in the
   // specification and Gecko, please don't use this.
   attribute unsigned long microTaskLevel;
+
+  /**
+   * The ID of the current inner window. New members must stay at the end of
+   * this interface to preserve existing native vtable slots.
+   */
+  readonly attribute unsigned long long currentInnerWindowID;
 };
 
 /**
