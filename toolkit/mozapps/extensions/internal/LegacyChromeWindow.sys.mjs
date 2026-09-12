@@ -27,6 +27,26 @@ function findManifest(source) {
   return null;
 }
 
+export function isOwnedLegacyChromeURL(addonId, url) {
+  try {
+    if (!Services.io.newURI(url).schemeIs("chrome")) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+
+  for (const manifest of manifests.keys()) {
+    if (
+      manifest.extension?.id === addonId &&
+      manifest.package.resolveRegisteredURI(url)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function setLegacyOverlayAttribute(element, attribute) {
   element.setAttributeNS(
     attribute.namespaceURI,

@@ -3610,6 +3610,96 @@ add_task(async function test_actual_classic_staged_update_and_cancel() {
   }
 });
 
+function createXULThemeXPI(id, version) {
+  return AddonTestUtils.createTempXPIFile({
+    "install.rdf": createInstallRDF(`
+      <em:id>${id}</em:id>
+      <em:type>4</em:type>
+      <em:name>${id}</em:name>
+      <em:version>${version}</em:version>
+      <em:targetApplication>
+        <Description>
+          <em:id>${APP_ID}</em:id>
+          <em:minVersion>1</em:minVersion>
+          <em:maxVersion>*</em:maxVersion>
+        </Description>
+      </em:targetApplication>
+    `),
+  });
+}
+
+add_task(async function test_replace_staged_xul_theme() {
+  const firstID = "a-staged-theme@tests.mozilla.org";
+  const replacementID = "b-staged-theme@tests.mozilla.org";
+  const replacement = createXULThemeXPI(replacementID, "2.0");
+  const original = createXULThemeXPI(replacementID, "1.0");
+
+  try {
+    const first = await promiseInstallFile(createXULThemeXPI(firstID, "1.0"));
+    await promiseInstallFile(original);
+    const cancelled = await promiseInstallFile(replacement);
+    await cancelled.cancel();
+    Assert.ok(!first.addon.userDisabled, "Cancel restores the first theme");
+
+    await promiseInstallFile(original);
+    await promiseInstallFile(replacement);
+    await promiseRestartManager();
+
+    const active = await AddonManager.getAddonByID(replacementID);
+    Assert.equal(active.version, "2.0", "The replacement version is installed");
+    Assert.ok(active.isActive, "The last selected theme starts after restart");
+    const inactive = await AddonManager.getAddonByID(firstID);
+    Assert.ok(inactive.userDisabled, "The previous selection stays disabled");
+  } finally {
+    for (const install of await AddonManager.getAllInstalls()) {
+      if (
+        install.state === AddonManager.STATE_INSTALLED &&
+        [firstID, replacementID].includes(install.addon.id)
+      ) {
+        await install.cancel();
+      }
+    }
+    for (const id of [firstID, replacementID]) {
+      await (await AddonManager.getAddonByID(id))?.uninstall();
+    }
+    await promiseRestartManager();
+  }
+});
+
+add_task(
+  { skip_if: () => !Services.policies },
+  async function test_install_xul_theme_with_locked_selection() {
+    const { EnterprisePolicyTesting } = ChromeUtils.importESModule(
+      "resource://testing-common/EnterprisePolicyTesting.sys.mjs"
+    );
+    const lockedID = "locked-theme@tests.mozilla.org";
+    const rejectedID = "rejected-theme@tests.mozilla.org";
+    await promiseInstallFile(createXULThemeXPI(lockedID, "1.0"));
+    await promiseRestartManager();
+
+    try {
+      await EnterprisePolicyTesting.setupPolicyEngineWithJson({
+        policies: { Extensions: { Locked: [lockedID] } },
+      });
+      const install = await AddonManager.getInstallForFile(
+        createXULThemeXPI(rejectedID, "1.0")
+      );
+      await Assert.rejects(install.install(), /Install failed: onInstallFailed/);
+      Assert.equal(install.error, AddonManager.ERROR_XUL_THEME_LOCKED);
+      Assert.ok(
+        (await AddonManager.getAddonByID(lockedID)).isActive,
+        "The policy-locked theme stays active"
+      );
+      await promiseRestartManager();
+      Assert.equal(await AddonManager.getAddonByID(rejectedID), null);
+    } finally {
+      await EnterprisePolicyTesting.setupPolicyEngineWithJson("");
+      await (await AddonManager.getAddonByID(lockedID)).uninstall();
+      await promiseRestartManager();
+    }
+  }
+);
+
 add_task(async function test_retained_scope_cleared_on_manager_restart() {
   clearP0Events();
   let managerRunning = true;

@@ -1575,6 +1575,49 @@ class AddonInstall {
     }
   }
 
+  async _selectXULTheme() {
+    const installs = [...XPIInstall.installs].filter(
+      install => install.state === AddonManager.STATE_INSTALLED
+    );
+    const candidates = installs.map(install => install.addon).filter(Boolean);
+    const previous = [
+      ...XPIExports.XPIDatabase.getAddons(),
+      ...candidates,
+    ].find(
+      addon =>
+        addon !== this.addon &&
+        addon.id !== this.addon.id &&
+        addon.isXULTheme &&
+        !addon.userDisabled
+    );
+    const previousInstall = installs.find(
+      install => install.addon === previous
+    );
+    this._previousSelectedXULThemes = previous
+      ? [previous, ...(previousInstall?._previousSelectedXULThemes ?? [])]
+      : [];
+    this.addon.userDisabled = false;
+    await XPIExports.XPIDatabase.selectXULTheme(this.addon);
+  }
+
+  async _restoreXULThemeSelection() {
+    const previousThemes = this._previousSelectedXULThemes ?? [];
+    this._previousSelectedXULThemes = [];
+    if (this.addon.userDisabled) {
+      return;
+    }
+
+    const pendingAddons = [...XPIInstall.installs]
+      .filter(install => install.state === AddonManager.STATE_INSTALLED)
+      .map(install => install.addon);
+    const previous = previousThemes.find(
+      addon => addon.inDatabase || pendingAddons.includes(addon)
+    );
+    if (previous?.userDisabled) {
+      await previous.setUserDisabled(false);
+    }
+  }
+
   /**
    * Starts installation of this add-on from whatever state it is currently at
    * if possible.
@@ -1685,7 +1728,9 @@ class AddonInstall {
         if (stagedAddon.exists()) {
           flushJarCache(stagedAddon);
         }
-        return this.unstageInstall(stagingDir);
+        return this.unstageInstall(stagingDir).then(() =>
+          this._restoreXULThemeSelection()
+        );
       }
       case AddonManager.STATE_POSTPONED: {
         logger.debug(`Cancelling postponed install of ${this.addon.id}`);
@@ -2135,72 +2180,77 @@ class AddonInstall {
       return;
     }
 
-    // Reinstall existing user-disabled addon (of the same installed version).
-    // If addon is marked to be uninstalled - don't reinstall it.
-    if (
-      this.existingAddon &&
-      this.existingAddon.location === this.location &&
-      this.existingAddon.version === this.addon.version &&
-      this.existingAddon.userDisabled &&
-      !this.existingAddon.pendingUninstall
-    ) {
-      await XPIExports.XPIDatabase.updateAddonDisabledState(
-        this.existingAddon,
-        {
-          userDisabled: false,
-        }
-      );
-      this.state = AddonManager.STATE_INSTALLED;
-      this._callInstallListeners("onInstallEnded", this.existingAddon.wrapper);
-      this._cleanup();
-      return;
-    }
-
-    for (let install of XPIInstall.installs) {
-      if (
-        install !== this &&
-        install.state === AddonManager.STATE_INSTALLED &&
-        install.location === this.location &&
-        install.addon.id === this.addon.id
-      ) {
-        await install.cancel();
-      }
-    }
-
-    let isSameLocation = this.existingAddon?.location == this.location;
-    let willActivate =
-      isSameLocation ||
-      !this.existingAddon ||
-      this.location.hasPrecedence(this.existingAddon.location);
-
-    let requiresRestart =
-      willActivate && XPIExports.XPIProvider.installRequiresRestart(this.addon);
-
-    logger.debug(
-      "Starting install of " + this.addon.id + " from " + this.sourceURI.spec
-    );
-
-    if (
-      this.addon.type === "theme" &&
-      this.addon.id !== this.initialActiveThemeID
-    ) {
-      // Propagate the theme ID that was active when a new theme install flow has
-      // started, in case we need to restore it (on user clicking Undo in the post-install
-      // theme dialog).
-      this.addon.previousActiveThemeID = this.initialActiveThemeID;
-    }
-
-    AddonManagerPrivate.callAddonListeners(
-      "onInstalling",
-      this.addon.wrapper,
-      requiresRestart
-    );
-
-    const stagingDir = this.location.installer.getStagingDir();
-    const stagedAddon = stagingDir.clone();
-    stagedAddon.append(`${this.addon.id}.xpi`);
-
+    let stagedAddon;
     try {
+      const isSameLocation = this.existingAddon?.location === this.location;
+      const reenabling =
+        isSameLocation &&
+        this.existingAddon.version === this.addon.version &&
+        this.existingAddon.userDisabled;
+      const reinstall = reenabling && !this.existingAddon.pendingUninstall;
+
+      if (!reinstall) {
+        for (let install of XPIInstall.installs) {
+          if (
+            install !== this &&
+            install.state === AddonManager.STATE_INSTALLED &&
+            install.location === this.location &&
+            install.addon.id === this.addon.id
+          ) {
+            await install.cancel();
+          }
+        }
+      }
+
+      if (this.addon.isXULTheme && (!this.existingAddon || reenabling)) {
+        await this._selectXULTheme();
+      }
+
+      // Reinstall existing user-disabled addon (of the same installed version).
+      // If addon is marked to be uninstalled - don't reinstall it.
+      if (reinstall) {
+        await XPIExports.XPIDatabase.updateAddonDisabledState(
+          this.existingAddon,
+          { userDisabled: false }
+        );
+        this.state = AddonManager.STATE_INSTALLED;
+        this._callInstallListeners("onInstallEnded", this.existingAddon.wrapper);
+        this._cleanup();
+        return;
+      }
+
+      const willActivate =
+        isSameLocation ||
+        !this.existingAddon ||
+        this.location.hasPrecedence(this.existingAddon.location);
+      const requiresRestart =
+        willActivate &&
+        XPIExports.XPIProvider.installRequiresRestart(this.addon);
+
+      logger.debug(
+        "Starting install of " + this.addon.id + " from " + this.sourceURI.spec
+      );
+
+      if (
+        this.addon.type === "theme" &&
+        this.addon.id !== this.initialActiveThemeID
+      ) {
+        // Propagate the theme ID that was active when a new theme install flow has
+        // started, in case we need to restore it (on user clicking Undo in the post-install
+        // theme dialog).
+        this.addon.previousActiveThemeID = this.initialActiveThemeID;
+      }
+
+      const stagingDir = this.location.installer.getStagingDir();
+      stagedAddon = stagingDir.clone();
+      stagedAddon.append(`${this.addon.id}.xpi`);
+
+      AddonManagerPrivate.callAddonListeners(
+        "onInstalling",
+        this.addon.wrapper,
+        requiresRestart
+      );
+
       await this.location.installer.requestStagingDir();
 
       // remove any previously staged files
@@ -2330,31 +2380,46 @@ class AddonInstall {
       await this._startupPromise;
     } catch (e) {
       logger.warn(
-        `Failed to install ${this.file.path} from ${this.sourceURI.spec} to ${stagedAddon.path}`,
+        `Failed to install ${this.addon.id} from ${this.sourceURI.spec}`,
         e
       );
 
-      this.location.unstageAddon(this.addon.id, "install");
-      if (this.existingAddon?.pendingUpgrade === this.addon) {
-        delete this.existingAddon.pendingUpgrade;
+      try {
+        await this._restoreXULThemeSelection();
+      } catch (error) {
+        logger.warn("Failed to restore the previous XUL theme selection", error);
       }
-      XPIExports.XPIProvider.activeAddons
-        .get(this.existingAddon?.id)
-        ?.clearPendingUpdate();
-      if (stagedAddon.exists()) {
-        recursiveRemove(stagedAddon);
+
+      if (stagedAddon) {
+        this.location.unstageAddon(this.addon.id, "install");
+        if (this.existingAddon?.pendingUpgrade === this.addon) {
+          delete this.existingAddon.pendingUpgrade;
+        }
+        XPIExports.XPIProvider.activeAddons
+          .get(this.existingAddon?.id)
+          ?.clearPendingUpdate();
+        if (stagedAddon.exists()) {
+          recursiveRemove(stagedAddon);
+        }
       }
       this.state = AddonManager.STATE_INSTALL_FAILED;
-      this.error = AddonManager.ERROR_FILE_ACCESS;
+      this.error =
+        this.addon.isXULTheme && e?.result === Cr.NS_ERROR_BLOCKED_BY_POLICY
+          ? AddonManager.ERROR_XUL_THEME_LOCKED
+          : AddonManager.ERROR_FILE_ACCESS;
       this._cleanup();
-      AddonManagerPrivate.callAddonListeners(
-        "onOperationCancelled",
-        this.addon.wrapper
-      );
+      if (stagedAddon) {
+        AddonManagerPrivate.callAddonListeners(
+          "onOperationCancelled",
+          this.addon.wrapper
+        );
+      }
       this._callInstallListeners("onInstallFailed");
     } finally {
       this.removeTemporaryFile();
-      this.location.installer.releaseStagingDir();
+      if (stagedAddon) {
+        this.location.installer.releaseStagingDir();
+      }
     }
   }
 

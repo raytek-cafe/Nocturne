@@ -100,6 +100,13 @@ const ERROR_L10N_IDS = new Map([
     -14,
     ["addon-install-error-soft-blocked2", "addon-install-error-soft-blocked2"],
   ],
+  [
+    -15,
+    [
+      "addon-install-error-xul-theme-locked",
+      "addon-install-error-xul-theme-locked",
+    ],
+  ],
 ]);
 
 customElements.define(

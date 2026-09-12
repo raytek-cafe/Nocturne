@@ -279,6 +279,14 @@ export const BootstrapLoader = {
           addon.optionsType = AddonManagerAPI.OPTIONS_TYPE_TAB;
         }
       }
+      if (
+        addon.optionsURL &&
+        manifest.optionsType == null &&
+        addon.optionsType == null &&
+        !addon.startupData.hasEmbeddedWebExtension
+      ) {
+        addon.startupData.legacyOptionsDialog = true;
+      }
     } else {
       addon.loader = null;
       addon.optionsURL = null;

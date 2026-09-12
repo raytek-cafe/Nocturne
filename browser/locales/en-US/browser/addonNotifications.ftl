@@ -140,3 +140,4 @@ addon-install-error-hard-blocked = { $addonName } violates Mozilla’s policies 
 addon-install-error-soft-blocked2 = { $addonName } is restricted and can’t be installed on { -brand-short-name }.
 # Enterprise policies is a feature aimed at system administrators who want to deploy custom settings for Firefox.
 addon-install-error-admin-install-only = You cannot install { $addonName } as an end user, it can only be installed by an organization using enterprise policies.
+addon-install-error-xul-theme-locked = { $addonName } could not be installed because your organization has locked another XUL theme.

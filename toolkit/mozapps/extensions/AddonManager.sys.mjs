@@ -4163,6 +4163,8 @@ export var AddonManager = {
     ["ERROR_ADMIN_INSTALL_ONLY", -13],
     // The add-on is soft-blocked (and so new installation are expected to fail).
     ["ERROR_SOFT_BLOCKED", -14],
+    // Another XUL theme is locked by enterprise policy.
+    ["ERROR_XUL_THEME_LOCKED", -15],
   ]),
   // The update check timed out
   ERROR_TIMEOUT: -1,
