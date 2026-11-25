@@ -10,6 +10,7 @@
 
 #include <EGL/eglext.h>
 #include <versionhelpers.h>
+#include <cwchar>
 #include <sstream>
 
 #include "anglebase/no_destructor.h"
@@ -86,6 +87,26 @@ namespace rx
 
 namespace
 {
+
+HRESULT CreateDXGIFactory1Dynamically(REFIID riid, void **factory)
+{
+    static const HMODULE module = []() -> HMODULE {
+        wchar_t path[MAX_PATH];
+        constexpr wchar_t suffix[] = L"\\dxgi.dll";
+        const UINT length = GetSystemDirectoryW(path, MAX_PATH);
+        if (length == 0 || length > MAX_PATH - ArraySize(suffix))
+        {
+            return nullptr;
+        }
+        std::wmemcpy(path + length, suffix, ArraySize(suffix));
+        return LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    }();
+    static const auto createFactory =
+        module ? reinterpret_cast<decltype(&CreateDXGIFactory1)>(
+                     GetProcAddress(module, "CreateDXGIFactory1"))
+               : nullptr;
+    return createFactory ? createFactory(riid, factory) : DXGI_ERROR_NOT_FOUND;
+}
 
 enum
 {
@@ -716,7 +737,7 @@ HRESULT Renderer11::callD3D11CreateDevice(PFN_D3D11_CREATE_DEVICE createDevice, 
     if (high != 0 || low != 0)
     {
         angle::ComPtr<IDXGIFactory1> factory;
-        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+        if (SUCCEEDED(CreateDXGIFactory1Dynamically(IID_PPV_ARGS(&factory))))
         {
             angle::ComPtr<IDXGIAdapter> temp;
             for (UINT i = 0; SUCCEEDED(factory->EnumAdapters(i, &temp)); i++)
@@ -760,7 +781,7 @@ HRESULT Renderer11::callD3D11On12CreateDevice(PFN_D3D12_CREATE_DEVICE createDevi
                                               bool debug)
 {
     angle::ComPtr<IDXGIFactory4> factory;
-    HRESULT result = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    HRESULT result = CreateDXGIFactory1Dynamically(IID_PPV_ARGS(&factory));
     if (FAILED(result))
     {
         return result;
