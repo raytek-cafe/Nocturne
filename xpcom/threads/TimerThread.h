@@ -97,18 +97,18 @@ class TimerThread final : public mozilla::Runnable, public nsIObserver {
 
     void WaitLoRes(const LARGE_INTEGER* aDuration, const uint64_t aTolerance_ms)
         MOZ_REQUIRES(this) {
-typedef BOOL (WINAPI *pfnSetWaitableTimerEx)(HANDLE hTimer, const LARGE_INTEGER *lpDueTime, LONG lPeriod, PTIMERAPCROUTINE pfnCompletionRoutine, LPVOID lpArgToCompletionRoutine, PREASON_CONTEXT WakeContext, ULONG TolerableDelay);
-static pfnSetWaitableTimerEx pSetWaitableTimerEx;
-
-typedef BOOL (WINAPI *pfnSetWaitableTimer)(HANDLE hTimer, const LARGE_INTEGER *lpDueTime, LONG lPeriod, PTIMERAPCROUTINE pfnCompletionRoutine, LPVOID lpArgToCompletionRoutine, BOOL fResume);
-static pfnSetWaitableTimer pSetWaitableTimer;
-
-      HMODULE module = GetModuleHandleW(L"kernel32.dll");
-      pSetWaitableTimerEx = (pfnSetWaitableTimerEx)GetProcAddress(module, "SetWaitableTimerEx"); // Windows Vista and up
-      if (!pSetWaitableTimerEx) {
-          pSetWaitableTimer = (pfnSetWaitableTimer)GetProcAddress(module, "SetWaitableTimer");
-      }
-      const BOOL b = (pSetWaitableTimerEx && pSetWaitableTimerEx(GetLoResTimer(), aDuration, 0, nullptr, nullptr, nullptr, aTolerance_ms)) || pSetWaitableTimer(GetLoResTimer(), aDuration, 0, nullptr, nullptr, 0);
+      using SetWaitableTimerExFn = BOOL(WINAPI*)(
+          HANDLE, const LARGE_INTEGER*, LONG, PTIMERAPCROUTINE, LPVOID,
+          PREASON_CONTEXT, ULONG);
+      static const auto set_waitable_timer_ex =
+          reinterpret_cast<SetWaitableTimerExFn>(::GetProcAddress(
+              ::GetModuleHandleW(L"kernel32.dll"), "SetWaitableTimerEx"));
+      const BOOL b =
+          (set_waitable_timer_ex &&
+           set_waitable_timer_ex(GetLoResTimer(), aDuration, 0, nullptr,
+                                 nullptr, nullptr, aTolerance_ms)) ||
+          ::SetWaitableTimer(GetLoResTimer(), aDuration, 0, nullptr, nullptr,
+                             FALSE);
       MOZ_RELEASE_ASSERT(b != 0);
       mMutex.AssertCurrentThreadOwns();
       Unlock();
