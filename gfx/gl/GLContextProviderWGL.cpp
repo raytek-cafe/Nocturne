@@ -178,7 +178,7 @@ bool WGLLibrary::EnsureInitialized() {
   // Now we can grab all the other symbols that we couldn't without having
   // a context current.
   // clang-format off
-    const SymLoadStruct reqExtSymbols[] = {
+    const SymLoadStruct pbufferSymbols[] = {
         { (PRFuncPtr*)&mSymbols.fCreatePbuffer, {{ "wglCreatePbufferARB", "wglCreatePbufferEXT" }} },
         { (PRFuncPtr*)&mSymbols.fDestroyPbuffer, {{ "wglDestroyPbufferARB", "wglDestroyPbufferEXT" }} },
         { (PRFuncPtr*)&mSymbols.fGetPbufferDC, {{ "wglGetPbufferDCARB", "wglGetPbufferDCEXT" }} },
@@ -187,19 +187,21 @@ bool WGLLibrary::EnsureInitialized() {
     //    { (PRFuncPtr*)&mSymbols.fReleaseTexImage, {{ "wglReleaseTexImageARB", "wglReleaseTexImageEXT" }} },
         { (PRFuncPtr*)&mSymbols.fChoosePixelFormat, {{ "wglChoosePixelFormatARB", "wglChoosePixelFormatEXT" }} },
     //    { (PRFuncPtr*)&mSymbols.fGetPixelFormatAttribiv, {{ "wglGetPixelFormatAttribivARB", "wglGetPixelFormatAttribivEXT" }} },
-        SYMBOL(GetExtensionsStringARB),
         END_OF_SYMBOLS
     };
   // clang-format on
-  if (!loader.LoadSymbols(reqExtSymbols)) {
-    NS_WARNING("reqExtSymbols missing");
-    return false;
+  if (!loader.LoadSymbols(pbufferSymbols, false)) {
+    ClearSymbols(pbufferSymbols);
   }
+  const SymLoadStruct extensionsStringSymbols[] = {
+      SYMBOL(GetExtensionsStringARB), END_OF_SYMBOLS};
+  (void)loader.LoadSymbols(extensionsStringSymbols, false);
 
   // --
 
-  const auto extString = mSymbols.fGetExtensionsStringARB(mRootDc);
-  MOZ_ASSERT(extString);
+  const auto extString = mSymbols.fGetExtensionsStringARB
+                             ? mSymbols.fGetExtensionsStringARB(mRootDc)
+                             : nullptr;
 
   // --
 
@@ -323,7 +325,12 @@ bool GLContextWGL::SwapBuffers() {
 
 void GLContextWGL::GetWSIInfo(nsCString* const out) const {
   out->AppendLiteral("wglGetExtensionsString: ");
-  out->Append(sWGLLib.mSymbols.fGetExtensionsStringARB(mDC));
+  if (sWGLLib.mSymbols.fGetExtensionsStringARB) {
+    const auto extensions = sWGLLib.mSymbols.fGetExtensionsStringARB(mDC);
+    if (extensions) {
+      out->Append(extensions);
+    }
+  }
 }
 
 HGLRC
@@ -358,7 +365,7 @@ static RefPtr<GLContext> CreateForWidget(const HWND window,
                                          const bool isWebRender,
                                          const bool requireAccelerated) {
   auto& wgl = sWGLLib;
-  if (!wgl.EnsureInitialized()) return nullptr;
+  if (!wgl.EnsureInitialized() || !wgl.mSymbols.fChoosePixelFormat) return nullptr;
 
   const auto dc = GetDC(window);
   if (!dc) return nullptr;
@@ -462,11 +469,9 @@ already_AddRefed<GLContext> GLContextProviderWGL::CreateForCompositorWidget(
       .forget();
 }
 
-/*static*/
-already_AddRefed<GLContext> GLContextProviderWGL::CreateHeadless(
-    const GLContextCreateDesc& desc, nsACString* const out_failureId) {
+static already_AddRefed<GLContext> CreatePbufferOffscreenContext(
+    const GLContextCreateDesc& desc) {
   auto& wgl = sWGLLib;
-  if (!wgl.EnsureInitialized()) return nullptr;
 
   int chosenFormat;
   UINT foundFormats = 0;
@@ -501,7 +506,7 @@ already_AddRefed<GLContext> GLContextProviderWGL::CreateHeadless(
       foundFormats = 0;
     }
   }
-  if (!foundFormats) {
+  if (!foundFormats && !forbidHardware) {
     const int kAttribs[] = {LOCAL_WGL_DRAW_TO_PBUFFER_ARB, true,
                             LOCAL_WGL_SUPPORT_OPENGL_ARB, true, 0};
     if (!wgl.mSymbols.fChoosePixelFormat(wgl.RootDc(), kAttribs, nullptr, 1,
@@ -533,6 +538,59 @@ already_AddRefed<GLContext> GLContextProviderWGL::CreateHeadless(
   if (!gl->Init()) return nullptr;
 
   return RefPtr<GLContext>(gl.get()).forget();
+}
+
+static already_AddRefed<GLContext> CreateWindowOffscreenContext(
+    const GLContextCreateDesc& desc) {
+  if (static_cast<bool>(desc.flags & CreateContextFlags::FORBID_HARDWARE)) {
+    // Do not relax the pbuffer's no-acceleration requirement.
+    return nullptr;
+  }
+
+  const auto window = CreateDummyWindow();
+  if (!window) return nullptr;
+  auto cleanupWindow = MakeScopeExit([&]() { (void)DestroyWindow(window); });
+
+  const auto dc = GetDC(window);
+  if (!dc) return nullptr;
+  auto cleanupDc = MakeScopeExit([&]() { (void)ReleaseDC(window, dc); });
+
+  PIXELFORMATDESCRIPTOR pfd{};
+  pfd.nSize = sizeof(PIXELFORMATDESCRIPTOR);
+  pfd.nVersion = 1;
+  pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL;
+  pfd.iLayerType = PFD_MAIN_PLANE;
+
+  const auto pixelFormat = ChoosePixelFormat(dc, &pfd);
+  if (!pixelFormat) return nullptr;
+  if (!SetPixelFormat(dc, pixelFormat, &pfd)) return nullptr;
+
+  const auto context = sWGLLib.CreateContextWithFallback(dc, true);
+  if (!context) return nullptr;
+
+  const auto fullDesc = GLContextDesc{desc, true};
+  const RefPtr<GLContextWGL> gl =
+      new GLContextWGL(fullDesc, dc, context, window);
+  cleanupDc.release();
+  cleanupWindow.release();
+  if (!gl->Init()) return nullptr;
+
+  return RefPtr<GLContext>(gl.get()).forget();
+}
+
+/*static*/
+already_AddRefed<GLContext> GLContextProviderWGL::CreateHeadless(
+    const GLContextCreateDesc& desc, nsACString* const out_failureId) {
+  auto& wgl = sWGLLib;
+  if (!wgl.EnsureInitialized()) return nullptr;
+
+  // Prefer the pbuffer's context isolation to a hidden window.
+  if (wgl.mSymbols.fCreatePbuffer && wgl.mSymbols.fChoosePixelFormat) {
+    RefPtr<GLContext> gl = CreatePbufferOffscreenContext(desc);
+    if (gl) return gl.forget();
+  }
+
+  return CreateWindowOffscreenContext(desc);
 }
 
 /*static*/
