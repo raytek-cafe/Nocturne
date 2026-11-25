@@ -9,6 +9,9 @@
 #include <stddef.h>
 #include <winnls.h>
 
+#include <utility>
+#include <vector>
+
 #include "base/check.h"
 #include "base/containers/heap_array.h"
 #include "base/containers/span.h"
@@ -17,6 +20,7 @@
 #include "base/win/static_constants.h"
 #include "base/win/win_util.h"
 #include "base/win/windows_handle_util.h"
+#include "base/win/windows_version.h"
 #include "sandbox/win/src/heap_helper.h"
 #include "sandbox/win/src/sandbox_nt_util.h"
 #include "sandbox/win/src/win_utils.h"
@@ -164,6 +168,47 @@ bool HandleCloserAgent::CloseHandles() {
   DWORD handle_count;
   if (!::GetProcessHandleCount(::GetCurrentProcess(), &handle_count)) {
     return false;
+  }
+
+  if (base::win::GetVersion() < base::win::Version::WIN8_1) {
+    // Snapshot candidates before closing anything: closing a file handle can
+    // allocate a dummy handle in the same table. A bounded scan that cannot
+    // account for every live handle must fail rather than skip cleanup.
+    constexpr uint32_t kHandleStride = 4;
+    constexpr uint32_t kMaxHandleValue = 0x40000;
+    std::vector<std::pair<HANDLE, std::wstring>> candidates;
+    DWORD remaining = handle_count;
+    for (uint32_t value = kHandleStride;
+         remaining && value <= kMaxHandleValue; value += kHandleStride) {
+      HANDLE handle = base::win::Uint32ToHandle(value);
+      auto type_name = GetTypeNameFromHandle(handle);
+      if (!type_name) {
+        continue;
+      }
+      --remaining;
+      if (*type_name == kFile || *type_name == kSection ||
+          *type_name == kALPCPort) {
+        candidates.emplace_back(handle, std::move(*type_name));
+      }
+    }
+    if (remaining) {
+      ::SetLastError(ERROR_MORE_DATA);
+      return false;
+    }
+    DWORD current_count;
+    if (!::GetProcessHandleCount(::GetCurrentProcess(), &current_count)) {
+      return false;
+    }
+    if (current_count != handle_count) {
+      ::SetLastError(ERROR_RETRY);
+      return false;
+    }
+    for (auto& [handle, type_name] : candidates) {
+      if (!MaybeCloseHandle(type_name, handle)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   // The system call will return only handles up to the buffer size so add a
