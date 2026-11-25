@@ -10,6 +10,7 @@
 
 #include "modules/desktop_capture/win/d3d_device.h"
 
+#include <cwchar>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,23 @@
 namespace webrtc {
 
 using Microsoft::WRL::ComPtr;
+
+namespace {
+
+HMODULE LoadDirectxSystemLibrary(const wchar_t* name) {
+  wchar_t path[MAX_PATH];
+  const UINT length = ::GetSystemDirectoryW(path, MAX_PATH);
+  const size_t name_length = std::wcslen(name);
+  if (length == 0 || length >= MAX_PATH ||
+      name_length + 2 > MAX_PATH - length) {
+    return nullptr;
+  }
+  path[length] = L'\\';
+  std::wmemcpy(path + length + 1, name, name_length + 1);
+  return ::LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+}
+
+}  // namespace
 
 D3dDevice::D3dDevice() = default;
 D3dDevice::D3dDevice(const D3dDevice& other) = default;
@@ -32,9 +50,18 @@ bool D3dDevice::Initialize(const ComPtr<IDXGIAdapter>& adapter) {
     return false;
   }
 
+  static const HMODULE module = LoadDirectxSystemLibrary(L"d3d11.dll");
+  static const auto create_device =
+      module ? reinterpret_cast<decltype(&::D3D11CreateDevice)>(
+                   ::GetProcAddress(module, "D3D11CreateDevice"))
+             : nullptr;
+  if (!create_device) {
+    return false;
+  }
+
   D3D_FEATURE_LEVEL feature_level;
   // Default feature levels contain D3D 9.1 through D3D 11.0.
-  _com_error error = D3D11CreateDevice(
+  _com_error error = create_device(
       adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
       D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
       nullptr, 0, D3D11_SDK_VERSION, d3d_device_.GetAddressOf(), &feature_level,
@@ -68,9 +95,18 @@ bool D3dDevice::Initialize(const ComPtr<IDXGIAdapter>& adapter) {
 
 // static
 std::vector<D3dDevice> D3dDevice::EnumDevices() {
+  static const HMODULE module = LoadDirectxSystemLibrary(L"dxgi.dll");
+  static const auto create_factory =
+      module ? reinterpret_cast<decltype(&::CreateDXGIFactory1)>(
+                   ::GetProcAddress(module, "CreateDXGIFactory1"))
+             : nullptr;
+  if (!create_factory) {
+    return {};
+  }
+
   ComPtr<IDXGIFactory1> factory;
   _com_error error =
-      CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+      create_factory(__uuidof(IDXGIFactory1),
                          reinterpret_cast<void**>(factory.GetAddressOf()));
   if (error.Error() != S_OK || !factory) {
     RTC_LOG(LS_WARNING) << "Cannot create IDXGIFactory1: "
